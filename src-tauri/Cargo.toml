@@ -1,6 +1,6 @@
 [package]
 name = "eleparium"
-version = "1.0.0"
+version = "1.1.0"
 description = "A living aquarium for your desktop"
 license = "MIT"
 edition = "2021"

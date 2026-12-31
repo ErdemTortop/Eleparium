@@ -5,7 +5,7 @@ import { LAYER_TANK, U, clamp, lerp, patch, rng, smooth, swayDepth } from './com
 import { Caustics, Mirror, Pipeline, type Quality } from './pipeline';
 import { Lamp, Tank } from './tank';
 import { Substrate } from './substrate';
-import { buildPlant, plantMaterial, tuftGeometry } from './plants';
+import { buildPlant, leavesReady, plantMaterial, tuftGeometry } from './plants';
 import { loadModel } from './hardscape';
 import { Fauna, type Obstacle } from './fauna';
 import { creature } from './fishmodel';
@@ -137,8 +137,8 @@ export class World {
   /** Small transparent portrait of a catalog item. */
   async thumb(cat: string, id: string, size = 144): Promise<string> {
     const g = new THREE.Group(); let view = new THREE.Vector3(0.35, 0.25, 1);
-    if (cat === 'plant') { const d = byId(PLANTS, id), carpet = d.kind === 'carpet' || d.kind === 'moss'; if (carpet) { const tg = tuftGeometry(d, 1); for (let i = 0; i < 7; i++) { const m = new THREE.Mesh(tg, plantMaterial(d)); const a = i * 1.047; m.position.set(i ? Math.cos(a) * 0.3 : 0, 0, i ? Math.sin(a) * 0.3 : 0); m.rotation.y = i * 1.7; g.add(m); } view.set(0.2, 0.55, 1); } else { g.add(new THREE.Mesh(buildPlant(d, 7, 0.9, 1, 9), plantMaterial(d))); if (d.kind === 'float') view.set(0.2, 0.8, 1); } }
-    else if (cat === 'animal') { const c = creature(id, 0); for (const p of c.parts) { const geo = p.geo.clone(); geo.setAttribute('iSwim', new THREE.InstancedBufferAttribute(new Float32Array([1.2, 0.35, 0, 0.5]), 4)); const m = new THREE.InstancedMesh(geo, p.mat, 1); m.setMatrixAt(0, new THREE.Matrix4()); m.frustumCulled = false; g.add(m); } g.rotation.y = 0.35; view.set(0, 0.08, 1); }
+    if (cat === 'plant') { const d = byId(PLANTS, id), carpet = d.kind === 'carpet' || d.kind === 'moss'; if (carpet) { const tg = tuftGeometry(d, 1); for (let i = 0; i < 7; i++) { const m = new THREE.Mesh(tg, plantMaterial(d)); const a = i * 1.047; m.position.set(i ? Math.cos(a) * 0.3 : 0, 0, i ? Math.sin(a) * 0.3 : 0); m.rotation.y = i * 1.7; g.add(m); } view.set(0.2, 0.55, 1); } else { g.add(new THREE.Mesh(buildPlant(d, 7, 0.9, 1, 9), plantMaterial(d))); if (d.kind === 'float') view.set(0.2, 0.8, 1); } await leavesReady(); }
+    else if (cat === 'animal') { const c = creature(id, 0); await c.wait; for (const p of c.parts) { const geo = p.geo.clone(); geo.setAttribute('iSwim', new THREE.InstancedBufferAttribute(new Float32Array([1.2, 0.35, 0, 0.5]), 4)); const m = new THREE.InstancedMesh(geo, p.mat, 1); m.setMatrixAt(0, new THREE.Matrix4()); m.frustumCulled = false; g.add(m); } g.rotation.y = 0.35; view.set(0, 0.08, 1); }
     else if (cat === 'gear') g.add(this.gear.portrait(id)); else g.add((await loadModel(modelDef({ cat, id }))).clone());
     const sc = new THREE.Scene(); sc.environment = this.scene.environment; sc.environmentIntensity = 0.7; const k = new THREE.DirectionalLight(0xfff4e6, 4), b = new THREE.DirectionalLight(0xb9a0ff, 1.6); k.position.set(1.5, 3, 2.5); b.position.set(-2, 1, -2); sc.add(k, b, new THREE.HemisphereLight(0xffffff, 0x443322, 1), g); g.updateMatrixWorld(true); const box = new THREE.Box3(); g.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) { m.geometry.computeBoundingBox(); box.union(m.geometry.boundingBox!.clone().applyMatrix4(m.matrixWorld)); } });
     const ctr = box.getCenter(new THREE.Vector3()), sz = box.getSize(new THREE.Vector3()), R = Math.max(sz.x, sz.y, sz.z * 0.7) * 0.53, cam = new THREE.OrthographicCamera(-R, R, R, -R, 0.01, 50); cam.position.copy(ctr).addScaledVector(view.normalize(), 12); cam.lookAt(ctr); const rt = new THREE.WebGLRenderTarget(size, size, { type: THREE.HalfFloatType, samples: 4 }), keep = [U.uWaterY.value, U.uCausticAmt.value, U.uSpot.value.w, U.uUV.value, U.uTime.value];

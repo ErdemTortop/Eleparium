@@ -131,7 +131,8 @@ npm run desktop:build  # Windows kurulum dosyası / installer (Rust gerekir / ne
 <summary><b>Görüntü nasıl oluşuyor? / How the picture is made</b></summary>
 
 - Kum, geometrisi yükseklik haritası olan bir zemindir; taneler shader içinde 3B Voronoi ile çizilir. / The bed is a heightfield whose grains are drawn as 3D Voronoi cells in the shader.
-- Bitkiler, kökler ve balıklar kodla üretilir. / Plants, driftwood and fish are generated in code.
+- Balıklar gerçek fotoğraflardan 3B gövdeye dönüştürülür, yüzgeçleri suda dalgalanır. / Fish are built into 3D bodies from real photographs, with fins that ripple in the water.
+- Bitkiler kodla büyür, yaprak dokuları gerçek yaprak taramalarıdır. / Plants grow in code and wear scans of real leaves.
 - Su yüzeyi ve yan camlar tankın içini gerçekten yansıtır. / The water surface and side panes really reflect the tank.
 - Kostikler, ışık huzmeleri, suyun ışığı emmesi, ortam gölgesi ve parlama her karede hesaplanır. / Caustics, light shafts, absorption, ambient occlusion and bloom are computed every frame.
 
@@ -142,6 +143,8 @@ Katkılar için [CONTRIBUTING.md](CONTRIBUTING.md). / Contributions welcome, see
 ## 💜 Teşekkürler / Credits
 
 - Taş ve heykel modelleri / stone and statue models: [Poly Haven](https://polyhaven.com) (CC0). Tam liste / full list: [CREDITS.md](CREDITS.md)
+- Balık fotoğrafları / fish photographs: Wikimedia Commons ve Flickr fotoğrafçıları / photographers (CC BY, CC BY-SA, public domain). `public/fish` içindeki görseller kendi lisanslarını korur. / Images in `public/fish` keep their own licences.
+- Yaprak taramaları / leaf scans: [ambientCG](https://ambientcg.com) (CC0)
 - [three.js](https://threejs.org), [Tauri](https://tauri.app), [Vite](https://vite.dev), [Lucide](https://lucide.dev), Space Grotesk, JetBrains Mono
 
 [MIT](LICENSE) © ErdemTortop

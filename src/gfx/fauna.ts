@@ -2,13 +2,15 @@ import * as THREE from 'three';
 import { ANIMALS, byId, type FishDef } from '../data/catalog';
 import type { Animal, State } from '../core/sim';
 import { LAYER_TANK, clamp, lerp } from './common';
-import { creature, swimDepth, variants } from './fishmodel';
+import { creature, swimDepth, variants, type CreatureMesh } from './fishmodel';
 
 export type Food = { p: THREE.Vector3; v: THREE.Vector3; amount: number; age: number; kind: number };
 export type Obstacle = { x: number; y: number; z: number; r: number };
 type Body = { a: Animal; def: FishDef; p: THREE.Vector3; v: THREE.Vector3; yaw: number; pitch: number; phase: number; beat: number; bend: number; amp: number; goal: THREE.Vector3; timer: number; dart: number; rest: number; seed: number; roll: number };
 const CAP = 64;
-type Batch = { meshes: THREE.InstancedMesh[]; swim: THREE.InstancedBufferAttribute; ids: number[]; n: number };
+/** Deep-bodied fish barely bend. */
+const STIFF: Record<string, number> = { angel: 0.5, discus: 0.45, gourami: 0.7, tiger: 0.8 };
+type Batch = { meshes: THREE.InstancedMesh[]; swim: THREE.InstancedBufferAttribute; ids: number[]; n: number; c: CreatureMesh };
 
 /** Moves every animal: schooling, wandering, feeding, sleeping, crawling. */
 export class Fauna {
@@ -17,7 +19,7 @@ export class Fauna {
   constructor(scene: THREE.Scene) { scene.add(this.group); }
   private batch(id: string, v: number) {
     const k = id + ':' + (v % variants(id)); let b = this.batches.get(k); if (b) return b; const c = creature(id, v), swim = new THREE.InstancedBufferAttribute(new Float32Array(CAP * 4), 4); swim.setUsage(THREE.DynamicDrawUsage);
-    b = { swim, ids: [], n: 0, meshes: c.parts.map((p) => { const g = p.geo.clone(); g.setAttribute('iSwim', swim); const m = new THREE.InstancedMesh(g, p.mat, CAP); m.frustumCulled = false; m.castShadow = p.shadow; m.receiveShadow = true; if (c.swim) m.customDepthMaterial = swimDepth; m.layers.enable(LAYER_TANK); m.userData.batch = k; m.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4); this.group.add(m); return m; }) };
+    b = { c, swim, ids: [], n: 0, meshes: c.parts.map((p) => { const g = p.geo.clone(); g.setAttribute('iSwim', swim); const m = new THREE.InstancedMesh(g, p.mat, CAP); m.frustumCulled = false; m.castShadow = p.shadow; m.receiveShadow = true; if (c.swim) m.customDepthMaterial = p.depth ?? swimDepth; m.layers.enable(LAYER_TANK); m.userData.batch = k; m.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4); this.group.add(m); return m; }) };
     this.batches.set(k, b); return b;
   }
   private spawn(a: Animal, s: State): Body { const def = byId(ANIMALS, a.id), { W, D } = s.dims, x = (Math.random() - 0.5) * W * 0.6, z = (Math.random() - 0.5) * D * 0.5, wy = s.water.level * s.dims.H * 0.93; const p = new THREE.Vector3(x, def.bottom ? this.ground(x, z) + 0.05 : Math.max(this.ground(x, z) + 0.4, wy * lerp(def.zone[0], def.zone[1], Math.random())), z); return { a, def, p, v: new THREE.Vector3(Math.random() - 0.5, 0, 0), yaw: Math.random() * 6, pitch: 0, phase: Math.random() * 6, beat: 0, bend: 0, amp: 0.5, goal: p.clone(), timer: 0, dart: 0, rest: 0, seed: Math.random(), roll: 0 }; }
@@ -51,8 +53,8 @@ export class Fauna {
   }
   private draw(all: Body[]) {
     for (const b of this.batches.values()) { b.n = 0; b.ids.length = 0; } const m = new THREE.Matrix4(), e = new THREE.Euler(0, 0, 0, 'YZX'), Q = new THREE.Quaternion(), S = new THREE.Vector3();
-    for (const o of all) { const b = this.batch(o.def.id, o.a.v); if (b.n >= CAP) continue; const len = o.def.size * (0.45 + 0.55 * o.a.grow); e.set(o.roll + (o.a.dead ? 0 : Math.sin(o.phase * 0.21) * 0.04), o.yaw, o.pitch); m.compose(o.p, Q.setFromEuler(e), S.setScalar(len * (o.def.body === 'fish' ? 0.8 : 1))); for (const k of b.meshes) k.setMatrixAt(b.n, m); b.swim.setXYZW(b.n, o.phase, o.amp, o.bend, o.phase * 0.8 + o.seed * 6); b.ids.push(o.a.uid); b.n++; }
-    for (const b of this.batches.values()) { for (const k of b.meshes) { k.count = b.n; k.visible = b.n > 0; k.instanceMatrix.needsUpdate = true; } b.swim.needsUpdate = true; }
+    for (const o of all) { const b = this.batch(o.def.id, o.a.v); if (b.n >= CAP) continue; const len = o.def.size * (0.45 + 0.55 * o.a.grow); e.set(o.roll + (o.a.dead ? 0 : Math.sin(o.phase * 0.21) * 0.04), o.yaw, o.pitch); m.compose(o.p, Q.setFromEuler(e), S.setScalar(len * (o.def.body === 'fish' ? 0.8 : 1))); for (const k of b.meshes) k.setMatrixAt(b.n, m); b.swim.setXYZW(b.n, o.phase, o.amp * (STIFF[o.def.id] ?? 1), o.bend, o.phase * 0.8 + o.seed * 6); b.ids.push(o.a.uid); b.n++; }
+    for (const b of this.batches.values()) { for (const k of b.meshes) { k.count = b.n; k.visible = b.n > 0 && b.c.ready; k.instanceMatrix.needsUpdate = true; } b.swim.needsUpdate = true; }
   }
   private stepFood(dt: number, wy: number, hw: number, hd: number) { for (let i = this.food.length - 1; i >= 0; i--) { const f = this.food[i]; f.age += dt; const g = this.ground(f.p.x, f.p.z) + 0.02; if (f.age > 2.2 || f.p.y < wy - 0.1) { f.v.y = lerp(f.v.y, -0.2 - f.kind * 0.12, dt); f.p.x += Math.sin(f.age * 2 + i) * dt * 0.06; } else { f.p.y = Math.max(f.p.y - dt * 2.5, wy - 0.02); f.v.y = 0; } if (f.p.y > g) f.p.addScaledVector(f.v, dt); else f.p.y = g; f.p.x = clamp(f.p.x, -hw, hw); f.p.z = clamp(f.p.z, -hd, hd); } }
   /** Nearest animal to a screen ray, generous enough for small moving fish. */

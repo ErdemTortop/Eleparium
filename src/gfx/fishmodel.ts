@@ -1,132 +1,118 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { canvasTex, clamp, lerp, normalFrom, patch, rng } from './common';
+import { canvasTex, clamp, lerp, patch, rng, smooth } from './common';
+import { SHOTS, type Shot } from './fishdata';
 
 /*
- * Fish are generated: a side profile gives the body, a painted canvas gives the skin.
- * Local space: nose at x=+0.5, tail root at x=-0.5, y up, z sideways. The canvas is a true side view.
+ * Fish are built from real side-view photographs. The back and belly line give a solid body, the photo is
+ * projected onto it, and the same photo cut out by its own alpha becomes the fins.
+ * Local space: nose at x=+0.5, tail root at x=-0.5, y up, z sideways.
  */
-type Pt = [number, number];
-type Fin = { base: [Pt, Pt]; tip: Pt[]; col: string; col2: string; edge?: string; spots?: string; flow?: number; pair?: number };
-type Spec = { top: Pt[]; bot: Pt[]; width: number; eye: [number, number, number]; iris: string; paint: (c: CanvasRenderingContext2D, X: (x: number) => number, Y: (y: number) => number, r: () => number) => void; fins: Fin[]; metal?: number; irid?: number; glow?: number; rough?: number; barbels?: boolean };
+type Style = { width: number; edge?: number; join?: number; flow: number; pec: [string, number]; metal?: number; irid?: number; glow?: number; rough?: number; bump?: number };
+const STYLE: Record<string, Style> = {
+  neon: { width: 0.075, flow: 0.5, pec: ['#d8dcd8', 0.8], metal: 0.25, irid: 0.5, glow: 0.8 },
+  rummy: { width: 0.07, flow: 0.5, pec: ['#dcdcd4', 0.8], metal: 0.3, irid: 0.3 },
+  harlequin: { width: 0.08, flow: 0.5, pec: ['#e8b090', 0.9], metal: 0.3, irid: 0.25 },
+  cherry: { width: 0.085, flow: 0.55, pec: ['#e88468', 0.9], metal: 0.2, irid: 0.2 },
+  tiger: { width: 0.1, edge: 1.2, flow: 0.5, pec: ['#e8b070', 0.9], metal: 0.35, irid: 0.25 },
+  guppy: { width: 0.08, flow: 0.8, pec: ['#d8d4c0', 0.8], metal: 0.25, irid: 0.5 },
+  betta: { width: 0.092, edge: 1.1, join: 0.12, flow: 0.85, pec: ['#b8a8c0', 1.1], metal: 0.25, irid: 0.5 },
+  angel: { width: 0.088, edge: 1.2, join: 0.17, flow: 0.45, pec: ['#e0dccc', 1.3], metal: 0.35, irid: 0.3 },
+  gourami: { width: 0.09, edge: 1.15, join: 0.14, flow: 0.45, pec: ['#d8c8a8', 1.2], metal: 0.3, irid: 0.45 },
+  discus: { width: 0.1, edge: 1.2, join: 0.17, flow: 0.3, pec: ['#c8b890', 1.3], metal: 0.15, irid: 0.35 },
+  gold: { width: 0.14, flow: 0.7, pec: ['#f08030', 1.3], metal: 0.08, irid: 0.1, rough: 0.5 },
+  cory: { width: 0.12, flow: 0.4, pec: ['#e4d4c0', 1.2], metal: 0.2, irid: 0.2 },
+  loach: { width: 0.1, flow: 0.4, pec: ['#e85020', 1.1], metal: 0.15, irid: 0.1 },
+};
 
-const curve = (p: Pt[], x: number) => { // Catmull-Rom through points sorted by x descending from the nose
+const curve = (p: number[][], x: number) => { // Catmull-Rom through points sorted by x descending from the nose
   let i = 0; while (i < p.length - 2 && x < p[i + 1][0]) i++; const a = p[Math.max(0, i - 1)], b = p[i], c = p[i + 1], d = p[Math.min(p.length - 1, i + 2)], t = clamp((x - b[0]) / (c[0] - b[0] || 1)), t2 = t * t, t3 = t2 * t;
   return 0.5 * (2 * b[1] + (c[1] - a[1]) * t + (2 * a[1] - 5 * b[1] + 4 * c[1] - d[1]) * t2 + (3 * b[1] - a[1] - 3 * c[1] + d[1]) * t3);
 };
-/** Classic torpedo outline scaled to a given depth. */
-const outline = (up: number, dn: number, ped: number, peak = 0.16): [Pt[], Pt[]] => [
-  [[0.5, 0], [0.47, up * 0.27], [0.38, up * 0.62], [peak + 0.08, up * 0.95], [peak - 0.06, up], [-0.12, up * 0.82], [-0.32, lerp(ped, up, 0.32)], [-0.44, ped], [-0.5, ped * 1.08]],
-  [[0.5, -0.004], [0.47, -dn * 0.3], [0.37, -dn * 0.68], [peak + 0.05, -dn * 0.97], [peak - 0.1, -dn], [-0.14, -dn * 0.8], [-0.32, -lerp(ped, dn, 0.3)], [-0.44, -ped], [-0.5, -ped * 1.08]]];
-const forked = (h: number, len: number, notch: number): Pt[] => [[-0.5 - len, h], [-0.5 - len * 0.82, h * 0.72], [-0.5 - len * (1 - notch), h * 0.24], [-0.5 - len * (1 - notch) + 0.01, 0], [-0.5 - len * (1 - notch), -h * 0.24], [-0.5 - len * 0.82, -h * 0.72], [-0.5 - len, -h]];
-const fan = (h: number, len: number): Pt[] => { const o: Pt[] = []; for (let i = 0; i <= 8; i++) { const a = lerp(1.15, -1.15, i / 8); o.push([-0.5 - Math.cos(a) * len, (Math.sin(a) / Math.sin(1.15)) * h]); } return o; };
-const std = (up: number, dn: number, ped: number, col: string, col2: string, o: { tail?: Pt[]; d?: number; a?: number; edge?: string; dx?: number } = {}): Fin[] => [
-  { base: [[-0.485, ped * 0.95], [-0.485, -ped * 0.95]], tip: o.tail ?? forked(up * 1.05, 0.24, 0.45), col, col2, edge: o.edge, flow: 0.25 },
-  { base: [[0.1 + (o.dx ?? 0), up * 0.93], [-0.14 + (o.dx ?? 0), up * 0.76]], tip: [[0.0 + (o.dx ?? 0), up * (1.75 + (o.d ?? 0))], [-0.09 + (o.dx ?? 0), up * (1.6 + (o.d ?? 0) * 0.8)], [-0.2 + (o.dx ?? 0), up * 1.05]], col, col2, edge: o.edge },
-  { base: [[-0.1, -dn * 0.83], [-0.34, -lerp(ped, dn, 0.24)]], tip: [[-0.18, -dn * (1.45 + (o.a ?? 0))], [-0.28, -dn * (1.15 + (o.a ?? 0) * 0.7)], [-0.4, -ped * 1.7]], col, col2, edge: o.edge },
-  { base: [[0.06, -dn * 0.95], [-0.01, -dn * 0.95]], tip: [[0.0, -dn * 1.4], [-0.05, -dn * 1.42], [-0.08, -dn * 1.15]], col, col2, pair: 0.035 },
-  { base: [[0.235, -dn * 0.22], [0.225, -dn * 0.52]], tip: [[0.1, -dn * 0.12], [0.07, -dn * 0.42], [0.12, -dn * 0.72]], col: '#d8d4c4', col2: col2, pair: 0.06 },
-];
-const grad = (c: CanvasRenderingContext2D, Y: (y: number) => number, up: number, dn: number, stops: [number, string][]) => { const g = c.createLinearGradient(0, Y(up), 0, Y(-dn)); stops.forEach(([s, k]) => g.addColorStop(s, k)); c.fillStyle = g; c.fillRect(0, 0, c.canvas.width, c.canvas.height); };
-const stripe = (c: CanvasRenderingContext2D, X: (x: number) => number, Y: (y: number) => number, x: number, w0: number, w1: number, up: number, dn: number, col: string, skew = 0, blur = 2) => { c.save(); c.filter = `blur(${blur}px)`; c.fillStyle = col; c.beginPath(); c.moveTo(X(x + w0), Y(up)); c.quadraticCurveTo(X(x + w0 * 0.8 + skew), Y(0), X(x + w1), Y(-dn)); c.lineTo(X(x - w1), Y(-dn)); c.quadraticCurveTo(X(x - w0 * 0.8 + skew), Y(0), X(x - w0), Y(up)); c.fill(); c.restore(); };
-const band = (c: CanvasRenderingContext2D, X: (x: number) => number, Y: (y: number) => number, x0: number, x1: number, y0: number, y1: number, h0: number, h1: number, col: string, blur = 2) => { c.save(); c.filter = `blur(${blur}px)`; c.fillStyle = col; c.beginPath(); c.moveTo(X(x0), Y(y0 + h0)); c.quadraticCurveTo(X((x0 + x1) / 2), Y((y0 + y1) / 2 + Math.max(h0, h1) * 1.15), X(x1), Y(y1 + h1)); c.lineTo(X(x1), Y(y1 - h1)); c.quadraticCurveTo(X((x0 + x1) / 2), Y((y0 + y1) / 2 - Math.max(h0, h1) * 1.05), X(x0), Y(y0 - h0)); c.fill(); c.restore(); };
-const speck = (c: CanvasRenderingContext2D, r: () => number, n: number, col: string, s0: number, s1: number) => { c.fillStyle = col; for (let i = 0; i < n; i++) { c.beginPath(); c.arc(r() * c.canvas.width, r() * c.canvas.height, s0 + r() * (s1 - s0), 0, 7); c.fill(); } };
-const S = (o: [Pt[], Pt[]], x: Omit<Spec, 'top' | 'bot'>): Spec => ({ top: o[0], bot: o[1], ...x });
-
-export const SPECS: Record<string, Spec[]> = {
-  neon: [S(outline(0.115, 0.125, 0.045), { width: 0.075, eye: [0.385, 0.022, 0.042], iris: '#9fd8e8', metal: 0.25, irid: 0.5, glow: 0.9, paint: (c, X, Y) => {
-    grad(c, Y, 0.115, 0.125, [[0, '#2c3320'], [0.28, '#4a5434'], [0.45, '#8d9a8a'], [0.62, '#d9dcd6'], [1, '#f2f0ea']]); band(c, X, Y, 0.1, -0.5, -0.045, -0.005, 0.05, 0.04, '#e3150c', 3); band(c, X, Y, 0.46, -0.36, 0.038, 0.035, 0.017, 0.016, '#0fb4ff', 1.5); band(c, X, Y, 0.42, -0.3, 0.042, 0.038, 0.007, 0.006, '#a8fff4', 1); }, fins: std(0.115, 0.125, 0.045, '#d8dcd8', '#c9d6d8') })],
-  rummy: [S(outline(0.1, 0.105, 0.04), { width: 0.07, eye: [0.39, 0.015, 0.038], iris: '#e0b060', metal: 0.4, irid: 0.3, paint: (c, X, Y) => {
-    grad(c, Y, 0.1, 0.105, [[0, '#5c6a4c'], [0.35, '#b9c0a8'], [0.6, '#e6e6de'], [1, '#f4f2ec']]); c.save(); c.filter = 'blur(7px)'; c.fillStyle = '#d4140c'; c.beginPath(); c.ellipse(X(0.44), Y(0), X(-0.17) - X(0), 60, 0, 0, 7); c.fill(); c.restore(); band(c, X, Y, -0.2, -0.5, -0.01, 0, 0.004, 0.016, '#15150f', 1.5); },
-    fins: [{ ...std(0.1, 0.105, 0.04, '#dcdcd4', '#d0d0c8')[0], spots: 'bars' }, ...std(0.1, 0.105, 0.04, '#dcdcd4', '#d0d0c8').slice(1)] })],
-  harlequin: [S(outline(0.165, 0.17, 0.05), { width: 0.08, eye: [0.38, 0.03, 0.045], iris: '#e8c070', metal: 0.4, irid: 0.25, paint: (c, X, Y) => {
-    grad(c, Y, 0.165, 0.17, [[0, '#9a4a20'], [0.35, '#e07a34'], [0.65, '#f0a868'], [1, '#f6dcc0']]); c.save(); c.filter = 'blur(2.5px)'; c.fillStyle = '#12131f'; c.beginPath(); c.moveTo(X(0.05), Y(0.1)); c.quadraticCurveTo(X(0.02), Y(-0.05), X(0.03), Y(-0.15)); c.quadraticCurveTo(X(-0.2), Y(-0.04), X(-0.5), Y(-0.004)); c.lineTo(X(-0.5), Y(0.012)); c.quadraticCurveTo(X(-0.2), Y(0.05), X(0.05), Y(0.1)); c.fill(); c.restore(); }, fins: std(0.165, 0.17, 0.05, '#e8551e', '#f0a060') })],
-  cherry: [S(outline(0.13, 0.135, 0.048), { width: 0.08, eye: [0.385, 0.02, 0.04], iris: '#f0c080', metal: 0.3, irid: 0.2, paint: (c, X, Y, r) => {
-    grad(c, Y, 0.13, 0.135, [[0, '#5e1408'], [0.35, '#b81f0e'], [0.7, '#e0351a'], [1, '#f07040']]); c.globalAlpha = 0.6; for (let i = 0; i < 11; i++) band(c, X, Y, 0.3 - i * 0.075, 0.24 - i * 0.075, 0.012 + (r() - 0.5) * 0.02, 0.012, 0.016, 0.016, '#2a0a08', 3); c.globalAlpha = 1; band(c, X, Y, 0.35, -0.5, 0.045, 0.03, 0.006, 0.006, '#f4b060', 2); }, fins: std(0.13, 0.135, 0.048, '#d42412', '#f06838') })],
-  tiger: [S(outline(0.205, 0.2, 0.066, 0.1), { width: 0.1, eye: [0.375, 0.02, 0.046], iris: '#e8b040', metal: 0.45, irid: 0.25, paint: (c, X, Y) => {
-    grad(c, Y, 0.205, 0.2, [[0, '#8a5a1e'], [0.3, '#d29a3a'], [0.6, '#ecc878'], [1, '#f8ecd0']]); c.save(); c.filter = 'blur(8px)'; c.fillStyle = '#e02a10'; c.beginPath(); c.arc(X(0.5), Y(0), 40, 0, 7); c.fill(); c.restore(); const k = '#0a0d0a'; stripe(c, X, Y, 0.365, 0.03, 0.022, 0.2, 0.13, k, 0.01); stripe(c, X, Y, 0.13, 0.06, 0.026, 0.22, 0.19, k, -0.012); stripe(c, X, Y, -0.17, 0.052, 0.04, 0.2, 0.2, k, 0.01); stripe(c, X, Y, -0.43, 0.034, 0.03, 0.12, 0.12, k); }, fins: std(0.205, 0.2, 0.066, '#e8340e', '#f7702a', { d: -0.1 }) })],
-  guppy: ['#ff6a10|#1450d8', '#18b8e0|#101040', '#f2d21a|#c02020'].map((k) => { const [a, b] = k.split('|'); return S(outline(0.085, 0.1, 0.05), { width: 0.075, eye: [0.4, 0.018, 0.04], iris: '#d8d8c0', metal: 0.35, irid: 0.7, glow: 0.15, paint: (c, X, Y, r) => {
-    grad(c, Y, 0.085, 0.1, [[0, '#6b6a4a'], [0.4, '#c4b890'], [1, '#efe6cc']]); c.save(); const g = c.createLinearGradient(X(0.15), 0, X(-0.5), 0); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.5, b); g.addColorStop(1, a); c.fillStyle = g; c.fillRect(0, 0, c.canvas.width, c.canvas.height); c.restore(); speck(c, r, 26, a, 3, 10); speck(c, r, 12, '#10101c', 3, 9); band(c, X, Y, 0.25, -0.3, 0.02, 0.02, 0.008, 0.02, '#8ff0ff', 3); },
-    fins: [{ base: [[-0.485, 0.05], [-0.485, -0.05]], tip: fan(0.34, 0.62), col: b, col2: a, spots: '#0c0c18', flow: 1 }, { base: [[-0.05, 0.075], [-0.16, 0.065]], tip: [[-0.2, 0.24], [-0.34, 0.22], [-0.36, 0.1]], col: b, col2: a, flow: 0.7 }, ...std(0.085, 0.1, 0.05, '#e8dcb8', '#e8dcb8').slice(2)] }); }),
-  betta: ['#c0101c|#5a0c3c', '#1c3cc8|#0b0e58', '#f0e8e4|#d06a8a', '#157a78|#0a1c3c'].map((k) => { const [a, b] = k.split('|'); return S(outline(0.11, 0.115, 0.075, 0.12), { width: 0.085, eye: [0.41, 0.018, 0.035], iris: '#c8b070', metal: 0.35, irid: 0.8, paint: (c, X, Y, r) => {
-    grad(c, Y, 0.11, 0.115, [[0, b], [0.4, a], [0.8, a], [1, b]]); speck(c, r, 160, 'rgba(120,190,255,.22)', 2, 5); c.save(); c.filter = 'blur(10px)'; c.fillStyle = b; c.globalAlpha = 0.6; c.fillRect(X(0.33), 0, 300, c.canvas.height); c.restore(); },
-    fins: [{ base: [[-0.47, 0.075], [-0.47, -0.075]], tip: fan(0.46, 0.7), col: b, col2: a, flow: 1.3 }, { base: [[0.02, 0.105], [-0.28, 0.085]], tip: [[-0.1, 0.42], [-0.3, 0.5], [-0.52, 0.36]], col: b, col2: a, flow: 1 }, { base: [[0.12, -0.11], [-0.42, -0.08]], tip: [[-0.02, -0.36], [-0.3, -0.52], [-0.62, -0.5]], col: b, col2: a, flow: 1.1 }, { base: [[0.18, -0.11], [0.13, -0.112]], tip: [[0.14, -0.4], [0.08, -0.46], [0.08, -0.32]], col: a, col2: a, pair: 0.03, flow: 0.6 }, std(0.11, 0.115, 0.075, a, a)[4]] }); }),
-  angel: ['#e9e6da|#14141a', '#f1ece0|#e08a28'].map((k) => { const [a, b] = k.split('|'); return S([[[0.5, 0.035], [0.47, 0.105], [0.41, 0.195], [0.32, 0.29], [0.18, 0.385], [0.02, 0.415], [-0.14, 0.375], [-0.28, 0.26], [-0.38, 0.145], [-0.45, 0.085], [-0.5, 0.085]], [[0.5, -0.02], [0.47, -0.07], [0.41, -0.15], [0.32, -0.255], [0.18, -0.36], [0.02, -0.4], [-0.14, -0.365], [-0.28, -0.255], [-0.38, -0.14], [-0.45, -0.085], [-0.5, -0.085]]], { width: 0.085, eye: [0.36, 0.055, 0.046], iris: '#e03018', metal: 0.5, irid: 0.35, paint: (c, X, Y, r) => {
-    grad(c, Y, 0.42, 0.4, [[0, '#a8966a'], [0.3, a], [1, '#f6f4ec']]); speck(c, r, 90, 'rgba(180,140,60,.18)', 3, 9); if (b === '#14141a') { stripe(c, X, Y, 0.355, 0.018, 0.02, 0.4, 0.35, b); stripe(c, X, Y, 0.08, 0.045, 0.035, 0.45, 0.45, b, -0.01); stripe(c, X, Y, -0.27, 0.05, 0.055, 0.45, 0.45, b); stripe(c, X, Y, -0.485, 0.02, 0.02, 0.2, 0.2, b); } else { c.save(); c.filter = 'blur(9px)'; c.fillStyle = b; c.beginPath(); c.ellipse(X(0.28), Y(0.26), 120, 70, 0.6, 0, 7); c.fill(); c.fillStyle = 'rgba(28,26,32,.85)'; for (let i = 0; i < 16; i++) { c.beginPath(); c.ellipse(X(0.1 - r() * 0.55), Y((r() - 0.5) * 0.7), 12 + r() * 38, 10 + r() * 26, r() * 3, 0, 7); c.fill(); } c.restore(); } },
-    fins: [{ base: [[-0.485, 0.083], [-0.485, -0.083]], tip: [[-0.95, 0.32], [-0.82, 0.2], [-0.78, 0], [-0.82, -0.2], [-0.95, -0.32]], col: '#d8d4c8', col2: '#e8e6e0', spots: 'bars', flow: 0.4 }, { base: [[0.1, 0.4], [-0.34, 0.19]], tip: [[-0.24, 0.98], [-0.42, 0.72], [-0.52, 0.32]], col: '#b8ac90', col2: '#dcd6c6', flow: 0.45 }, { base: [[0.05, -0.39], [-0.34, -0.18]], tip: [[-0.3, -1.02], [-0.44, -0.7], [-0.52, -0.3]], col: '#b8ac90', col2: '#dcd6c6', flow: 0.45 }, { base: [[0.2, -0.32], [0.16, -0.35]], tip: [[0.0, -0.95], [-0.05, -1.0], [0.05, -0.7]], col: '#e8e6e0', col2: '#fff', pair: 0.03, flow: 0.6 }, std(0.3, 0.3, 0.08, a, a)[4]] }); }),
-  gourami: [S(outline(0.19, 0.185, 0.07, 0.1), { width: 0.085, eye: [0.385, 0.03, 0.045], iris: '#d83018', metal: 0.5, irid: 0.6, glow: 0.12, paint: (c, X, Y) => {
-    grad(c, Y, 0.19, 0.185, [[0, '#2c7c94'], [0.5, '#38b4c8'], [1, '#2a90b4']]); for (let i = 0; i < 15; i++) stripe(c, X, Y, 0.3 - i * 0.056, 0.012, 0.01, 0.22, 0.22, '#d4301a', -0.03, 1.5); c.save(); c.filter = 'blur(6px)'; c.fillStyle = '#c84a28'; c.fillRect(X(0.36), 0, 200, Y(0)); c.fillStyle = '#1c86c0'; c.fillRect(X(0.36), Y(0), 200, 200); c.restore(); }, fins: [std(0.19, 0.185, 0.07, '#d8401c', '#58c0d8', { tail: fan(0.17, 0.2) })[0], { base: [[0.14, 0.185], [-0.36, 0.1]], tip: [[0.02, 0.29], [-0.22, 0.31], [-0.48, 0.24]], col: '#d8401c', col2: '#3fb0d0', edge: '#f0502a' }, { base: [[0.1, -0.18], [-0.38, -0.09]], tip: [[0.0, -0.27], [-0.24, -0.3], [-0.5, -0.22]], col: '#3fa8c8', col2: '#d8401c', edge: '#f0502a' }, { base: [[0.2, -0.15], [0.185, -0.155]], tip: [[0.06, -0.52], [0.04, -0.54], [0.05, -0.5]], col: '#f0602a', col2: '#f0602a', pair: 0.03, flow: 0.8 }, std(0.19, 0.185, 0.07, '#e8d8b0', '#e8d8b0')[4]] })],
-  discus: ['#e8431a|#38c8e0', '#1f78c8|#8fe8f4', '#f0a21c|#fff0c0'].map((k) => { const [a, b] = k.split('|'); return S([[[0.5, 0.01], [0.46, 0.12], [0.34, 0.29], [0.15, 0.41], [-0.03, 0.435], [-0.22, 0.37], [-0.37, 0.21], [-0.46, 0.1], [-0.5, 0.1]], [[0.5, 0], [0.46, -0.1], [0.34, -0.27], [0.15, -0.4], [-0.03, -0.43], [-0.22, -0.37], [-0.37, -0.21], [-0.46, -0.1], [-0.5, -0.1]]], { width: 0.085, eye: [0.365, 0.04, 0.043], iris: '#e01c10', metal: 0.25, irid: 0.5, glow: 0.08, paint: (c, X, Y, r) => {
-    c.fillStyle = a; c.fillRect(0, 0, 9999, 9999); c.save(); c.strokeStyle = b; c.globalAlpha = 0.8; c.filter = 'blur(1.2px)'; for (let i = -9; i < 10; i++) { c.lineWidth = 4 + r() * 3; c.beginPath(); for (let j = 0; j <= 16; j++) { const x = 0.42 - j * 0.058, y = i * 0.05 * (1 - 0.25 * Math.abs(x)) + Math.sin(j * 0.9 + i * 1.7) * 0.012; j ? c.lineTo(X(x), Y(y)) : c.moveTo(X(x), Y(y)); } c.stroke(); } c.restore(); c.globalAlpha = 0.35; for (let i = 0; i < 6; i++) stripe(c, X, Y, 0.36 - i * 0.15, 0.02, 0.02, 0.45, 0.45, '#2a1008', 0, 6); c.globalAlpha = 1; },
-    fins: [{ base: [[-0.485, 0.098], [-0.485, -0.098]], tip: fan(0.2, 0.22), col: a, col2: b, flow: 0.2 }, { base: [[0.2, 0.385], [-0.44, 0.12]], tip: [[0.06, 0.53], [-0.24, 0.56], [-0.56, 0.32]], col: a, col2: b, edge: '#20100c' }, { base: [[0.15, -0.395], [-0.44, -0.12]], tip: [[0.02, -0.53], [-0.26, -0.55], [-0.56, -0.32]], col: a, col2: b, edge: '#20100c' }, { base: [[0.2, -0.37], [0.15, -0.39]], tip: [[0.08, -0.6], [0.04, -0.6], [0.06, -0.48]], col: a, col2: b, pair: 0.03 }, std(0.3, 0.3, 0.08, a, a)[4]] }); }),
-  gold: ['#f2600c|#ffb040', '#f8f0e4|#f0480c'].map((k) => { const [a, b] = k.split('|'); return S(outline(0.2, 0.22, 0.08, 0.1), { width: 0.14, eye: [0.385, 0.045, 0.045], iris: '#e8c040', metal: 0.45, irid: 0.15, paint: (c, X, Y) => {
-    grad(c, Y, 0.2, 0.22, [[0, b === '#ffb040' ? '#c83c06' : a], [0.5, a], [1, '#ffd890']]); if (b !== '#ffb040') { c.save(); c.filter = 'blur(6px)'; c.fillStyle = b; for (const [x, y, q, w] of [[0.36, 0.1, 80, 60], [0, 0.12, 120, 60], [-0.3, -0.02, 70, 80]]) { c.beginPath(); c.ellipse(X(x), Y(y), q, w, 0.3, 0, 7); c.fill(); } c.restore(); } },
-    fins: [{ base: [[-0.485, 0.075], [-0.485, -0.075]], tip: forked(0.36, 0.62, 0.42), col: a, col2: b, flow: 0.9, pair: 0.02 }, ...std(0.2, 0.22, 0.08, a, b, { d: 0.35, a: 0.2 }).slice(1)] }); }),
-  cory: [S([[[0.5, -0.03], [0.46, 0.05], [0.36, 0.13], [0.22, 0.19], [0.08, 0.185], [-0.12, 0.13], [-0.32, 0.075], [-0.44, 0.055], [-0.5, 0.06]], [[0.5, -0.04], [0.46, -0.09], [0.36, -0.115], [0.2, -0.125], [0.05, -0.125], [-0.12, -0.11], [-0.32, -0.065], [-0.44, -0.05], [-0.5, -0.055]]], { width: 0.12, eye: [0.35, 0.06, 0.036], iris: '#c8a060', metal: 0.3, irid: 0.25, barbels: true, paint: (c, X, Y, r) => {
-    grad(c, Y, 0.19, 0.125, [[0, '#c8a48c'], [0.4, '#e4cdb8'], [1, '#f8efe6']]); speck(c, r, 120, 'rgba(120,80,60,.12)', 2, 5); const k = '#0d0c10'; stripe(c, X, Y, 0.35, 0.05, 0.035, 0.18, 0.09, k, 0, 3); stripe(c, X, Y, 0.08, 0.07, 0.0, 0.2, -0.06, k, 0, 3); stripe(c, X, Y, -0.42, 0.05, 0.05, 0.1, 0.1, k, 0, 3); }, fins: [{ ...std(0.16, 0.12, 0.055, '#e0d0c0', '#e8dccf')[0], tip: forked(0.17, 0.26, 0.35) }, { base: [[0.14, 0.18], [-0.04, 0.155]], tip: [[0.08, 0.38], [0.0, 0.33], [-0.1, 0.2]], col: '#141016', col2: '#5a4a48' }, ...std(0.15, 0.12, 0.055, '#e0d0c0', '#e8dccf').slice(2)] })],
-  loach: [S([[[0.5, -0.03], [0.46, 0.04], [0.35, 0.12], [0.18, 0.165], [0.02, 0.17], [-0.16, 0.145], [-0.34, 0.1], [-0.44, 0.085], [-0.5, 0.085]], [[0.5, -0.045], [0.45, -0.085], [0.33, -0.11], [0.16, -0.12], [0, -0.12], [-0.16, -0.115], [-0.34, -0.09], [-0.44, -0.08], [-0.5, -0.08]]], { width: 0.105, eye: [0.33, 0.05, 0.026], iris: '#d8a040', metal: 0.25, irid: 0.1, barbels: true, paint: (c, X, Y) => {
-    grad(c, Y, 0.17, 0.12, [[0, '#c86a14'], [0.5, '#f09a2c'], [1, '#f8cc84']]); const k = '#100d0c'; stripe(c, X, Y, 0.33, 0.055, 0.035, 0.18, 0.12, k, 0.01); stripe(c, X, Y, 0.06, 0.09, 0.03, 0.2, 0.13, k); stripe(c, X, Y, -0.3, 0.085, 0.065, 0.2, 0.13, k); }, fins: [std(0.17, 0.12, 0.085, '#e01c0c', '#f04a20', { tail: forked(0.21, 0.27, 0.45) })[0], { base: [[0.02, 0.168], [-0.13, 0.148]], tip: [[-0.06, 0.33], [-0.13, 0.29], [-0.2, 0.18]], col: '#141010', col2: '#c87830' }, ...std(0.15, 0.12, 0.085, '#e8280e', '#f05a28').slice(2)] })],
-};
-
-function bodyGeometry(s: Spec) {
-  const NX = 40, NA = 24, pos: number[] = [], uv: number[] = [], idx: number[] = [], maxU = Math.max(...s.top.map((p) => p[1])), maxD = Math.max(...s.bot.map((p) => -p[1]));
-  for (let i = 0; i <= NX; i++) { const t = i / NX, x = 0.5 - (t < 0.12 ? (t / 0.12) ** 1.7 * 0.12 : t), a = curve(s.top, x), b = curve(s.bot, x), cy = (a + b) / 2, hh = Math.max((a - b) / 2, 0.0012), f = 0.5 - x, w = s.width * Math.pow(clamp(f * 3.4), 0.55) * (1 - 0.86 * Math.pow(clamp((f - 0.22) / 0.78), 1.25)) + 0.001;
-    for (let j = 0; j <= NA; j++) { const an = (j / NA) * Math.PI * 2, c = Math.cos(an), q = Math.sin(an), y = cy + hh * c, z = w * Math.sign(q) * Math.pow(Math.abs(q), 0.88) * (1 - 0.18 * c * Math.sign(c)); pos.push(x, y, Math.min(Math.abs(z), Math.max(hh * 1.1, 0.004)) * Math.sign(z)); uv.push(0.5 - x, (y + maxD * 1.03) / ((maxU + maxD) * 1.06)); } }
-  for (let i = 0; i < NX; i++) for (let j = 0; j < NA; j++) { const a = i * (NA + 1) + j, b = a + NA + 1; idx.push(a, a + 1, b, b, a + 1, b + 1); }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setIndex(idx); g.computeVertexNormals();
-  const n = g.getAttribute('normal'); for (let i = 0; i <= NX; i++) { const a = i * (NA + 1), b = a + NA, v = new THREE.Vector3(n.getX(a) + n.getX(b), n.getY(a) + n.getY(b), n.getZ(a) + n.getZ(b)).normalize(); n.setXYZ(a, v.x, v.y, v.z); n.setXYZ(b, v.x, v.y, v.z); }
-  g.setAttribute('aFin', new THREE.Float32BufferAttribute(new Float32Array(pos.length / 3 * 2), 2)); return { g, maxU, maxD };
+/** Cross section at x. Where tall fins join, the section widens and thins out so the skin runs into the fin without a seam. */
+function section(s: Shot, st: Style, x: number) {
+  const X = Math.max(x, -0.5), a = curve(s.t, X), b = curve(s.d, X), f = s.t[0][0] - x, join = smooth(0.36, 0.12, x) * smooth(-0.5, -0.36, x), hh = (a - b) / 2;
+  const w = Math.min(st.width * Math.pow(clamp(f * 3.4), 0.55) * (1 - 0.86 * Math.pow(clamp((f - 0.22) / 0.78), 1.25)), hh * 1.15);
+  return { cy: (a + b) / 2, hh: Math.max(hh * (1 + (st.join ?? 0.04) * join), 0.002), w, p: (st.edge ?? 1) + (st.join ?? 0.04) * join * 5 };
 }
-/** Fins: a sheet stretched from the base line to the tip curve. aFin = (flutter weight, pectoral flag). */
-function finGeometry(s: Spec) {
-  const out: THREE.BufferGeometry[] = [];
-  s.fins.forEach((f, k) => { const isPec = k === s.fins.length - 1 && f.pair; for (const side of f.pair ? [-1, 1] : [0]) {
-    const NU = 18, NV = 8, pos: number[] = [], uv: number[] = [], col: number[] = [], af: number[] = [], idx: number[] = [], a = new THREE.Color(f.col), b = new THREE.Color(f.col2), e = f.edge ? new THREE.Color(f.edge) : null, c = new THREE.Color(), sp = f.spots && f.spots !== 'bars' ? new THREE.Color(f.spots) : null, pts = [...f.tip];
-    for (let i = 0; i <= NU; i++) { const u = i / NU, bx = lerp(f.base[0][0], f.base[1][0], u), by = lerp(f.base[0][1], f.base[1][1], u), q = u * (pts.length - 1), qi = Math.min(pts.length - 2, q | 0), qt = q - qi, P = (n: number) => pts[clamp(n, 0, pts.length - 1)], cr = (m: 0 | 1) => { const p0 = P(qi - 1)[m], p1 = P(qi)[m], p2 = P(qi + 1)[m], p3 = P(qi + 2)[m]; return 0.5 * (2 * p1 + (p2 - p0) * qt + (2 * p0 - 5 * p1 + 4 * p2 - p3) * qt * qt + (3 * p1 - p0 - 3 * p2 + p3) * qt ** 3); };
-      const jag = 1 - 0.035 * Math.abs(Math.sin(u * 31)), tx = bx + (cr(0) - bx) * jag, ty = by + (cr(1) - by) * jag;
-      for (let j = 0; j <= NV; j++) { const v = j / NV, x = lerp(bx, tx, v), y = lerp(by, ty, v), z0 = side * (f.pair ?? 0), z = isPec ? side * (s.width * 0.8 + v * 0.085) : k === 0 && f.pair ? side * v * 0.09 * (1 - Math.abs(u - 0.5)) : z0 + side * v * 0.03; pos.push(x, y, z); uv.push(u * (NU / 18) * (f.flow && f.flow > 0.6 ? 2.4 : 1), v); c.copy(a).lerp(b, v ** 0.8); if (e && v > 0.82) c.copy(e); if (sp && Math.sin(u * 23 + v * 5) * Math.sin(v * 17 + u * 9) > 0.55) c.copy(sp); if (f.spots === 'bars') { const m = Math.abs(u - 0.5) * 2; if ((m > 0.32 && m < 0.62 && v > 0.25) || (m < 0.12 && v > 0.1 && k === 0 && s.fins.length < 6 && f.tip.length > 5)) c.setHex(0x101014); } col.push(c.r, c.g, c.b); af.push(v * (f.flow ?? 0.15), isPec ? side * v : 0); } }
-    for (let i = 0; i < NU; i++) for (let j = 0; j < NV; j++) { const p = i * (NV + 1) + j, q = p + NV + 1; idx.push(p, q, p + 1, q, q + 1, p + 1); }
-    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setAttribute('aFin', new THREE.Float32BufferAttribute(af, 2)); g.setIndex(idx); g.computeVertexNormals(); out.push(g);
-  } });
-  if (s.barbels) for (const z of [-1, 1]) for (const q of [0, 1]) { const g = new THREE.CylinderGeometry(0.003, 0.006, 0.09, 4); g.rotateZ(-0.7 - q * 0.5).translate(0.5, -0.075 - q * 0.01, z * (0.02 + q * 0.015)); const n = g.getAttribute('position').count; g.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(n * 3).fill(0.6), 3)); g.setAttribute('aFin', new THREE.Float32BufferAttribute(new Float32Array(n * 2), 2)); out.push(g); }
-  return mergeGeometries(out)!;
+const lens = (p: number, sin: number, c: number) => Math.pow(sin, p) * (1 - 0.12 * Math.abs(c));
+const setUv = (s: Shot, uv: number[], x: number, y: number) => { const [x0, x1, y0, y1] = s.b; uv.push((x - x0) / (x1 - x0), (y - y0) / (y1 - y0)); };
+const geo = (pos: number[], uv: number[], fin: number[], idx: number[]) => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2)); g.setAttribute('aFin', new THREE.Float32BufferAttribute(fin, 2)); g.setIndex(idx); g.computeVertexNormals(); return g; };
+
+function bodyGeometry(s: Shot, st: Style) {
+  const NX = 60, NA = 32, pos: number[] = [], uv: number[] = [], idx: number[] = [], x0 = s.t[0][0], len = x0 + 0.52;
+  for (let i = 0; i <= NX; i++) {
+    const t = i / NX, x = x0 - (t < 0.15 ? Math.pow(t / 0.15, 1.8) * 0.15 : t) * len, q0 = section(s, st, x), cy = q0.cy, end = smooth(-0.535, -0.33, x), hh = i ? Math.max(q0.hh * (0.55 + 0.45 * smooth(-0.52, -0.46, x)), 0.002) : 0.0005, w = q0.w * end + 0.001;
+    for (let j = 0; j <= NA; j++) { const an = (j / NA) * Math.PI * 2, c = Math.cos(an), q = Math.sin(an), y = cy + hh * c; pos.push(x, y, w * Math.sign(q) * lens(q0.p, Math.abs(q), c)); setUv(s, uv, x, cy + (y - cy) * 0.975); }
+  }
+  for (let i = 0; i < NX; i++) for (let j = 0; j < NA; j++) { const a = i * (NA + 1) + j, b = a + NA + 1; idx.push(a, b, a + 1, b, b + 1, a + 1); }
+  const g = geo(pos, uv, new Array((pos.length / 3) * 2).fill(0), idx), n = g.getAttribute('normal');
+  for (let i = 0; i <= NX; i++) { const a = i * (NA + 1), b = a + NA, v = new THREE.Vector3(n.getX(a) + n.getX(b), n.getY(a) + n.getY(b), n.getZ(a) + n.getZ(b)).normalize(); n.setXYZ(a, v.x, v.y, v.z); n.setXYZ(b, v.x, v.y, v.z); }
+  // Ease the shading towards the flat fins along the rim so the two read as one skin.
+  for (let i = 0; i <= NX; i++) for (let j = 0; j <= NA; j++) { const k = i * (NA + 1) + j, an = (j / NA) * Math.PI * 2, q = Math.sin(an), v = new THREE.Vector3(n.getX(k), n.getY(k), n.getZ(k)); v.y *= 0.45 + 0.55 * Math.min(1, Math.abs(q) * 1.5); v.z += Math.sign(q || 1) * 0.12; v.normalize(); n.setXYZ(k, v.x, v.y, v.z); }
+  return g;
 }
-function eyeGeometry(s: Spec) {
-  const [x, y, r0] = s.eye, r = r0 * 0.84, a = curve(s.top, x), b = curve(s.bot, x), f = 0.5 - x, w = s.width * Math.pow(clamp(f * 3.4), 0.55), c = (y - (a + b) / 2) / ((a - b) / 2), z = Math.min(w, ((a - b) / 2) * 1.1) * Math.sqrt(Math.max(0, 1 - c * c));
-  const gs = [-1, 1].map((d) => { const g = new THREE.SphereGeometry(r, 18, 14); g.rotateX((d * Math.PI) / 2).scale(1, 1, 0.55).rotateY(d * 0.22).translate(x, y, d * (z - r * 0.16)); return g; });
-  const g = mergeGeometries(gs)!; g.setAttribute('aFin', new THREE.Float32BufferAttribute(new Float32Array(g.getAttribute('position').count * 2), 2)); return g;
+/** The whole cut-out as one supple sheet through the middle of the body. aFin.x grows with distance from the body. */
+function sheetGeometry(s: Shot, st: Style) {
+  const [x0, x1, y0, y1] = s.b, NU = Math.round(clamp((x1 - x0) * 40, 30, 80)), NV = Math.round(clamp((y1 - y0) * 36, 16, 64)), pos: number[] = [], uv: number[] = [], fin: number[] = [], idx: number[] = [];
+  for (let i = 0; i <= NU; i++) for (let j = 0; j <= NV; j++) {
+    const x = lerp(x0, x1, i / NU), y = lerp(y0, y1, j / NV), X = clamp(x, -0.5, s.t[0][0]), dy = Math.max(y - curve(s.t, X), curve(s.d, X) - y, 0), dx = Math.max(-0.5 - x, 0), d = Math.hypot(dx, dy), w = smooth(0, 0.7, d) * 1.5 * st.flow * (x > 0.3 ? 0.4 : 1);
+    pos.push(x, y, w * 0.045 * Math.sin(x * 11 + y * 15) + w * 0.03 * Math.sin(y * 31 - x * 7)); setUv(s, uv, x, y); fin.push(w, 0);
+  }
+  for (let i = 0; i < NU; i++) for (let j = 0; j < NV; j++) { const p = i * (NV + 1) + j, q = p + NV + 1; idx.push(p, q, p + 1, q, q + 1, p + 1); }
+  return geo(pos, uv, fin, idx);
+}
+/** Half thickness of the body at a point of the side view. */
+const skinZ = (s: Shot, st: Style, x: number, y: number) => { const q = section(s, st, x), c = clamp((y - q.cy) / q.hh, -0.97, 0.97); return q.w * lens(q.p, Math.sqrt(1 - c * c), c); };
+/** Glossy, slightly bulging lenses over the photographed eyes. */
+function eyeGeometry(s: Shot, st: Style) {
+  const [x, y, r] = s.e, pos: number[] = [], uv: number[] = [], idx: number[] = [], R = 8, A = 28;
+  for (const d of [-1, 1]) { const o = pos.length / 3; for (let i = 0; i <= R; i++) for (let j = 0; j <= A; j++) { const k = (i / R) * 1.08, an = (j / A) * Math.PI * 2, px = x + Math.cos(an) * r * k, py = y + Math.sin(an) * r * k; pos.push(px, py, d * (skinZ(s, st, px, py) + r * 0.34 * Math.sqrt(Math.max(0, 1.166 - k * k)) - r * 0.04)); setUv(s, uv, px, py); }
+    for (let i = 0; i < R; i++) for (let j = 0; j < A; j++) { const p = o + i * (A + 1) + j, q = p + A + 1; if (d > 0) idx.push(p, q, p + 1, q, q + 1, p + 1); else idx.push(p, p + 1, q, q, p + 1, q + 1); } }
+  return geo(pos, uv, new Array((pos.length / 3) * 2).fill(0), idx);
+}
+/** Clear, always beating pectoral fins on both sides. */
+function pectoralGeometry(s: Shot, st: Style) {
+  const NU = 14, NV = 8, x = 0.2, a = curve(s.t, x), b = curve(s.d, x), hh = (a - b) / 2, y = (a + b) / 2 - hh * 0.38, L = 0.13 * st.pec[1], pos: number[] = [], uv: number[] = [], fin: number[] = [], idx: number[] = [], z = skinZ(s, st, x, y);
+  for (const d of [-1, 1]) { const o = pos.length / 3; for (let i = 0; i <= NU; i++) for (let j = 0; j <= NV; j++) { const u = i / NU, v = j / NV, an = lerp(0.35, -0.95, u), l = L * v * (0.72 + 0.28 * Math.sin(u * Math.PI)); pos.push(x - Math.cos(an) * l, y + Math.sin(an) * l + (0.5 - u) * 0.028, d * (z + v * 0.05)); uv.push(u * 0.55, v); fin.push(v * 0.08, d * v); }
+    for (let i = 0; i < NU; i++) for (let j = 0; j < NV; j++) { const p = o + i * (NV + 1) + j, q = p + NV + 1; idx.push(p, q, p + 1, q, q + 1, p + 1); } }
+  return geo(pos, uv, fin, idx);
 }
 
 /** Swimming: a travelling wave along the spine. iSwim = (phase, amplitude, bend, fin beat). */
 const SWIM_PARS = 'attribute vec2 aFin; attribute vec4 iSwim;';
 const SWIM = /* glsl */ `
-{ float s = 0.5 - position.x; float env = 0.012 + 0.10*s*s + 0.05*max(s-0.9,0.);
+{ float s = 0.5 - position.x; float s1 = min(s,1.); float env = 0.012 + 0.10*s1*s1 + 0.09*(s-s1);
   float ph = iSwim.x - s*4.6; float dz = env*iSwim.y*sin(ph) - iSwim.z*(s-0.2)*abs(s-0.2)*0.55;
   float slope = iSwim.y*(0.2*s*sin(ph) - env*4.6*cos(ph)) - iSwim.z*abs(s-0.2)*1.1;
   float c = cos(slope*.8), n = sin(slope*.8);
   transformed.x -= transformed.z*n*-1.; transformed.z = transformed.z*c + dz;
-  transformed.z += aFin.x*(0.07*sin(iSwim.x*.55 - s*6. + position.y*9.) + 0.035*sin(iSwim.x*.9+position.y*17.));
+  transformed.z += aFin.x*(0.06*sin(iSwim.x*.55 - s*4.5 + position.y*5.) + 0.02*sin(iSwim.x*.9 - s*3. + position.y*9.));
+  transformed.y += aFin.x*0.035*sin(iSwim.x*.45 - s*4.); transformed.x += aFin.x*0.02*sin(iSwim.x*.4+position.y*6.);
   float fl = aFin.y; transformed.z += fl*0.05*(1.+sin(iSwim.w)); transformed.x += abs(fl)*0.035*sin(iSwim.w+1.); }`;
-const SWIM_N = /* glsl */ `{ float s = 0.5 - position.x; float ph = iSwim.x - s*4.6; float env=0.012+0.10*s*s; float sl = iSwim.y*(0.2*s*sin(ph) - env*4.6*cos(ph)) - iSwim.z*abs(s-0.2)*1.1; objectNormal = normalize(vec3(objectNormal.x + objectNormal.z*sl, objectNormal.y, objectNormal.z - objectNormal.x*sl)); }`;
-export const swimDepth = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide });
-swimDepth.onBeforeCompile = (sh) => { sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\n' + SWIM_PARS).replace('#include <begin_vertex>', '#include <begin_vertex>\n' + SWIM); };
+const SWIM_N = /* glsl */ `{ float s = 0.5 - position.x; float ph = iSwim.x - s*4.6; float s1=min(s,1.); float env=0.012+0.10*s1*s1+0.09*(s-s1); float sl = iSwim.y*(0.2*s*sin(ph) - env*4.6*cos(ph)) - iSwim.z*abs(s-0.2)*1.1; objectNormal = normalize(vec3(objectNormal.x + objectNormal.z*sl, objectNormal.y, objectNormal.z - objectNormal.x*sl)); }`;
+const swimmingDepth = (m: THREE.MeshDepthMaterial) => { m.onBeforeCompile = (sh) => { sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\n' + SWIM_PARS).replace('#include <begin_vertex>', '#include <begin_vertex>\n' + SWIM); }; m.customProgramCacheKey = () => 'swimd'; return m; };
+export const swimDepth = swimmingDepth(new THREE.MeshDepthMaterial({ side: THREE.DoubleSide }));
 
-let scaleN: THREE.Texture, rays: THREE.Texture, finMat: THREE.Material; const eyeMats = new Map<string, THREE.Material>();
-const scalesN = () => (scaleN ??= (() => { const t = normalFrom(256, 256, (c) => { c.fillStyle = '#000'; c.fillRect(0, 0, 256, 256); const s = 32; for (let j = 9; j >= -1; j--) for (let i = -1; i < 9; i++) { const x = i * s + (j % 2 ? s / 2 : 0), y = j * s * 0.86 * (256 / (s * 0.86 * 8)) * 1; const g = c.createRadialGradient(x + 6, y, 2, x, y, s * 0.66); g.addColorStop(0, '#fff'); g.addColorStop(0.75, '#999'); g.addColorStop(1, '#222'); c.fillStyle = g; c.beginPath(); c.arc(x, y, s * 0.62, 0, 7); c.fill(); } }, 1.1); t.wrapS = t.wrapT = THREE.RepeatWrapping; return t; })());
-const finRays = () => (rays ??= canvasTex(256, 128, (c) => { c.clearRect(0, 0, 256, 128); c.fillStyle = 'rgba(205,205,205,.78)'; c.fillRect(0, 0, 256, 128); for (let i = 0; i < 26; i++) { const x = (i + 0.5) * (256 / 26); c.strokeStyle = 'rgba(255,255,255,.95)'; c.lineWidth = 2.4; c.beginPath(); c.moveTo(x, 128); c.lineTo(x, 50); c.stroke(); c.lineWidth = 1.2; for (const d of [-2, 2]) { c.beginPath(); c.moveTo(x, 60); c.lineTo(x + d, 0); c.stroke(); } } const g = c.createLinearGradient(0, 128, 0, 0); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,.35)'); c.globalCompositeOperation = 'destination-out'; c.fillStyle = g; c.fillRect(0, 0, 256, 128); }));
 
-export type CreatureMesh = { parts: { geo: THREE.BufferGeometry; mat: THREE.Material; shadow: boolean }[]; swim: boolean };
-function fish(s: Spec, seed: number): CreatureMesh {
-  const { g, maxU, maxD } = bodyGeometry(s), W = 1024, H = 512, r = rng(seed), X = (x: number) => (0.5 - x) * W, Y = (y: number) => (1 - (y + maxD * 1.03) / ((maxU + maxD) * 1.06)) * H;
-  const map = canvasTex(W, H, (c) => { s.paint(c, X, Y, r);
-    c.save(); c.globalCompositeOperation = 'multiply'; const gx = 46, gy = Math.round(gx * ((maxU + maxD) * 1.06 * W) / H * 0) + 20; c.strokeStyle = 'rgba(40,30,20,.16)'; c.lineWidth = 1.3; for (let j = 0; j < H / gy + 1; j++) for (let i = 4; i < gx; i++) { const x = (i + (j % 2) * 0.5) * (W / gx), y = j * gy; c.beginPath(); c.arc(x - 9, y, 13, -0.95, 0.95); c.stroke(); } c.restore();
-    c.save(); c.strokeStyle = 'rgba(30,20,10,.38)'; c.lineWidth = 3; c.filter = 'blur(1px)'; c.beginPath(); c.arc(X(s.eye[0] - 0.02), Y(s.eye[1] - 0.02), W * 0.115, -0.9, 1.15); c.stroke(); c.beginPath(); c.moveTo(X(0.5), Y(s.bot[0][1] - 0.004)); c.quadraticCurveTo(X(0.47), Y(s.bot[0][1] - 0.014), X(0.45), Y(s.bot[0][1] - 0.03)); c.stroke(); c.restore(); });
-  const nm = scalesN().clone(); nm.needsUpdate = true; const m = new THREE.MeshPhysicalMaterial({ map, normalMap: nm, normalScale: new THREE.Vector2(0.7, 0.7), roughness: s.rough ?? 0.34, metalness: (s.metal ?? 0.3) * 0.7, clearcoat: 0.35, clearcoatRoughness: 0.25, iridescence: s.irid ?? 0, iridescenceIOR: 1.35, iridescenceThicknessMinimum: 180, iridescenceThicknessMaximum: 420 });
-  nm.repeat.set(5.5, 5.5 * (maxU + maxD)); if (s.glow) { m.emissiveMap = map; m.emissive.set(0xffffff); m.emissiveIntensity = s.glow; }
-  patch(m, { key: 'fish' + (s.glow ? 'g' : ''), vertPars: SWIM_PARS, vertNormal: SWIM_N, vert: SWIM, fragEmissive: s.glow ? 'totalEmissiveRadiance *= pow(max(0.,max(diffuseColor.b,diffuseColor.r)-min(diffuseColor.r,min(diffuseColor.g,diffuseColor.b))),2.) * .5;' : '' });
-  finMat ??= patch(new THREE.MeshStandardMaterial({ map: finRays(), vertexColors: true, side: THREE.DoubleSide, transparent: true, roughness: 0.4, alphaTest: 0.08 }), { key: 'fin', trans: 1.1, vertPars: SWIM_PARS, vertNormal: SWIM_N, vert: SWIM });
-  let em = eyeMats.get(s.iris); if (!em) { em = patch(new THREE.MeshPhysicalMaterial({ map: canvasTex(8, 128, (c) => { const g = c.createLinearGradient(0, 0, 0, 128); g.addColorStop(0, '#000'); g.addColorStop(0.27, '#030303'); g.addColorStop(0.3, s.iris); g.addColorStop(0.39, s.iris); g.addColorStop(0.47, '#1a140c'); g.addColorStop(1, '#0c0a08'); c.fillStyle = g; c.fillRect(0, 0, 8, 128); }), roughness: 0.12, clearcoat: 1, clearcoatRoughness: 0.03, metalness: 0.1 }), { key: 'eye', vertPars: SWIM_PARS, vertNormal: SWIM_N, vert: SWIM }); eyeMats.set(s.iris, em); }
-  return { swim: true, parts: [{ geo: g, mat: m, shadow: true }, { geo: eyeGeometry(s), mat: em, shadow: false }, { geo: finGeometry(s), mat: finMat, shadow: true }] };
+const texL = new THREE.TextureLoader();
+let rays: THREE.Texture;
+const finRays = () => (rays ??= canvasTex(256, 128, (c) => { c.clearRect(0, 0, 256, 128); c.fillStyle = 'rgba(215,215,215,.34)'; c.fillRect(0, 0, 256, 128); for (let i = 0; i < 24; i++) { const x = (i + 0.5) * (256 / 24); c.strokeStyle = 'rgba(255,255,255,.75)'; c.lineWidth = 2; c.beginPath(); c.moveTo(x, 128); c.lineTo(x, 60); c.stroke(); c.lineWidth = 1; for (const d of [-3, -1, 1, 3]) { c.beginPath(); c.moveTo(x, 64); c.lineTo(x + d, 0); c.stroke(); } } const g = c.createLinearGradient(0, 128, 0, 0); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(0.8, 'rgba(0,0,0,.35)'); g.addColorStop(1, 'rgba(0,0,0,.95)'); c.globalCompositeOperation = 'destination-out'; c.fillStyle = g; c.fillRect(0, 0, 256, 128); }));
+
+export type CreatureMesh = { parts: { geo: THREE.BufferGeometry; mat: THREE.Material; shadow: boolean; depth?: THREE.Material }[]; swim: boolean; ready: boolean; wait: Promise<void> };
+const now = { ready: true, wait: Promise.resolve() };
+const PEC_IN_PHOTO = new Set(['discus0', 'discus1', 'discus2', 'cory0', 'loach0']);
+const PEC_TINT: Record<string, string> = { gold1: '#d8d0d0', angel1: '#d8d4cc' };
+function fish(id: string, key: string): CreatureMesh {
+  const s = SHOTS[key], st = STYLE[id], swimming = { vertPars: SWIM_PARS, vertNormal: SWIM_N, vert: SWIM }; let done = () => {}; const wait = new Promise<void>((r) => (done = r));
+  const out: CreatureMesh = { swim: true, ready: false, wait, parts: [] }, map = texL.load(`fish/${key}.webp`, () => { out.ready = true; done(); }, undefined, () => done()); map.colorSpace = THREE.SRGBColorSpace; map.anisotropy = 16;
+  const skin = patch(new THREE.MeshPhysicalMaterial({ map, bumpMap: map, bumpScale: st.bump ?? 1.2, roughness: st.rough ?? 0.38, metalness: st.metal ?? 0.2, clearcoat: 0.45, clearcoatRoughness: 0.22, iridescence: st.irid ?? 0, iridescenceIOR: 1.35, iridescenceThicknessMinimum: 180, iridescenceThicknessMaximum: 420 }), { key: 'fish' + (st.glow ?? 0), ...swimming, fragColor: 'if (diffuseColor.a < .3) discard; diffuseColor.a = 1.; diffuseColor.rgb *= 1.12;', fragNormal: 'normal = normalize(normal + (viewMatrix*vec4(0.,1.,0.,0.)).xyz*.3);',
+    fragEmissive: st.glow ? `{ float hi = max(diffuseColor.b,diffuseColor.r), lo = min(diffuseColor.r,min(diffuseColor.g,diffuseColor.b)); totalEmissiveRadiance += diffuseColor.rgb*(hi-lo)*(hi-lo)*${st.glow.toFixed(2)}; }` : '' });
+  const fins = patch(new THREE.MeshStandardMaterial({ map, side: THREE.DoubleSide, transparent: true, roughness: 0.62, alphaTest: 0.06 }), { key: 'fins', trans: 0.9, ...swimming, fragColor: 'diffuseColor.rgb *= 1.15;' });
+  const eye = patch(new THREE.MeshPhysicalMaterial({ map, roughness: 0.16, clearcoat: 1, clearcoatRoughness: 0.03 }), { key: 'eye', ...swimming, fragColor: 'diffuseColor.a = 1.; diffuseColor.rgb *= 1.25;' });
+  const pec = patch(new THREE.MeshStandardMaterial({ map: finRays(), color: PEC_TINT[key] ?? st.pec[0], side: THREE.DoubleSide, transparent: true, roughness: 0.4, alphaTest: 0.04, depthWrite: false }), { key: 'pec', trans: 0.9, ...swimming });
+  out.parts = [{ geo: bodyGeometry(s, st), mat: skin, shadow: true }, { geo: eyeGeometry(s, st), mat: eye, shadow: false }, { geo: sheetGeometry(s, st), mat: fins, shadow: true, depth: swimmingDepth(new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, map, alphaTest: 0.4 })) }, ...(PEC_IN_PHOTO.has(key) ? [] : [{ geo: pectoralGeometry(s, st), mat: pec, shadow: false }])];
+  return out;
 }
 function withFin(g: THREE.BufferGeometry, col: THREE.Color, flut = 0) { const n = g.getAttribute('position').count; g.deleteAttribute('uv'); if (!g.getAttribute('color')) g.setAttribute('color', new THREE.Float32BufferAttribute(Array.from({ length: n * 3 }, (_, i) => col.toArray()[i % 3]), 3)); g.setAttribute('aFin', new THREE.Float32BufferAttribute(Array.from({ length: n * 2 }, (_, i) => (i % 2 ? 0 : flut)), 2)); return g.index ? g.toNonIndexed() : g; }
 function shrimp(col: string, op: number): CreatureMesh {
@@ -138,17 +124,19 @@ function shrimp(col: string, op: number): CreatureMesh {
   const v = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
   for (const s of [-1, 1]) { for (let i = 0; i < 5; i++) { const x = 0.26 - i * 0.075; rod(v(x, 0.11, s * 0.04), v(x + 0.03, 0.08, s * 0.13), 0.008, c); rod(v(x + 0.03, 0.08, s * 0.13), v(x + 0.045 - i * 0.02, 0, s * 0.16), 0.006, d); } for (let i = 0; i < 5; i++) rod(v(-0.02 - i * 0.075, 0.15, s * 0.025), v(-0.05 - i * 0.075, 0.07, s * 0.035), 0.012, c, 0.25); rod(v(0.42, 0.19, s * 0.02), v(0.78, 0.33, s * 0.16), 0.004, c, 0.3); rod(v(0.42, 0.18, s * 0.02), v(0.7, 0.1, s * 0.2), 0.003, c, 0.3); const e = new THREE.SphereGeometry(0.02, 8, 6); e.translate(0.39, 0.225, s * 0.052); parts.push(withFin(e, new THREE.Color(0.004, 0.004, 0.006))); for (const q of [0.4, 1]) { const f = new THREE.CircleGeometry(0.055, 8); f.scale(1.5, 0.6, 1).rotateX(1.2).rotateY(s * q * 0.5).translate(-0.5, 0.05, s * 0.03 * q); parts.push(withFin(f, c, 0.1)); } } rod(v(0.38, 0.23, 0), v(0.56, 0.255, 0), 0.014, c);
   const m = patch(new THREE.MeshPhysicalMaterial({ vertexColors: true, side: THREE.DoubleSide, roughness: 0.25, clearcoat: 0.5, transparent: op < 1, opacity: op }), { key: 'shr', trans: 0.9, vertPars: SWIM_PARS, vertNormal: SWIM_N, vert: SWIM });
-  return { swim: true, parts: [{ geo: mergeGeometries(parts)!, mat: m, shadow: true }] };
+  return { swim: true, ...now, parts: [{ geo: mergeGeometries(parts)!, mat: m, shadow: true }] };
 }
 function snail(): CreatureMesh {
   const N = 110, A = 16, pos: number[] = [], col: number[] = [], idx: number[] = []; for (let i = 0; i <= N; i++) { const t = i / N, a = t * Math.PI * 2 * 2.6, k = Math.pow(t, 1.7), R = 0.29 * k + 0.004, cr = 0.255 * k, cx = Math.cos(a) * cr, cy = Math.sin(a) * cr; for (let j = 0; j <= A; j++) { const b = (j / A) * 6.2832; const rr = R * (0.92 + 0.08 * Math.cos(b * 2)); pos.push(cx + Math.cos(a) * Math.cos(b) * rr, 0.36 + cy + Math.sin(a) * Math.cos(b) * rr, (1 - k) * 0.22 + Math.sin(b) * rr * 0.9 - 0.04); const st = Math.sin(t * 95 + Math.sin(b * 3) * 1.3) > 0.1; const q = st ? [0.02, 0.018, 0.014] : [0.62, 0.42, 0.14]; col.push(...q); } }
   for (let i = 0; i < N; i++) for (let j = 0; j < A; j++) { const a = i * (A + 1) + j, b = a + A + 1; idx.push(a, b, a + 1, b, b + 1, a + 1); }
   const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3)); g.setIndex(idx); g.computeVertexNormals(); const foot = new THREE.SphereGeometry(0.3, 16, 8); foot.scale(1.45, 0.24, 0.72).translate(0.08, 0.05, 0); const fc = new THREE.Color(0.13, 0.11, 0.08), P = [withFin(g, fc), withFin(foot, fc)]; for (const s of [-1, 1]) { const q = new THREE.CylinderGeometry(0.008, 0.018, 0.24, 5); q.rotateZ(-1).rotateY(s * 0.4).translate(0.55, 0.13, s * 0.09); P.push(withFin(q, fc)); }
-  return { swim: false, parts: [{ geo: mergeGeometries(P)!, mat: patch(new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.22, clearcoat: 0.6, side: THREE.DoubleSide }), { key: 'snl', vertPars: 'attribute vec2 aFin; attribute vec4 iSwim;' }), shadow: true }] };
+  return { swim: false, ...now, parts: [{ geo: mergeGeometries(P)!, mat: patch(new THREE.MeshPhysicalMaterial({ vertexColors: true, roughness: 0.22, clearcoat: 0.6, side: THREE.DoubleSide }), { key: 'snl', vertPars: 'attribute vec2 aFin; attribute vec4 iSwim;' }), shadow: true }] };
 }
 const cache = new Map<string, CreatureMesh>();
-export const variants = (id: string) => SPECS[id]?.length ?? (id === 'shrimp' ? 3 : 1);
+const COUNT: Record<string, number> = {};
+for (const k of Object.keys(SHOTS)) { const id = k.replace(/\d$/, ''); COUNT[id] = (COUNT[id] ?? 0) + 1; }
+export const variants = (id: string) => COUNT[id] ?? (id === 'shrimp' ? 3 : 1);
 export function creature(id: string, variant: number): CreatureMesh {
   const v = variant % variants(id), k = id + v; let c = cache.get(k); if (c) return c;
-  c = id === 'shrimp' ? shrimp(['#d8200c', '#e8a010', '#1c50b8'][v], 1) : id === 'amano' ? shrimp('#a8a08c', 0.72) : id === 'nerite' ? snail() : fish(SPECS[id][v], v * 13 + 5); cache.set(k, c); return c;
+  c = id === 'shrimp' ? shrimp(['#d8200c', '#e8a010', '#1c50b8'][v], 1) : id === 'amano' ? shrimp('#a8a08c', 0.72) : id === 'nerite' ? snail() : fish(id, k); cache.set(k, c); return c;
 }
