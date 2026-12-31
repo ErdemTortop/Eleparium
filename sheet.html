@@ -1,0 +1,6 @@
+<!doctype html><style>body{margin:8px;background:#1a1722;color:#ddd;font:11px sans-serif}div{display:inline-block;width:150px;text-align:center;margin:2px}img{width:146px}canvas{position:fixed;width:40px;height:30px;right:0;top:0}</style><canvas id="view"></canvas><script type="module">
+import { World } from '/src/gfx/world.ts'; import { newState } from '/src/core/sim.ts'; import * as C from '/src/data/catalog.ts';
+const w=new World(document.getElementById('view'), newState(9,4.6,4.2,Date.now())); w.frame(.01,Date.now());
+const q=new URLSearchParams(location.search).get('c'); const L={stone:C.STONES,wood:C.WOODS,decor:C.DECORS,plant:C.PLANTS,animal:C.ANIMALS,gear:C.GEARS};
+for(const c of q.split(',')) for(const i of L[c]){const d=document.createElement('div'); d.innerHTML=`<img src="${await w.thumb(c,i.id,292)}"><br>${i.n[1]}`; document.body.append(d)}
+</script>

@@ -1,0 +1,6 @@
+<!doctype html><style>html,body{margin:0;height:100%;background:#000}canvas{width:100vw;height:100vh;display:block}</style><canvas id="view"></canvas><script type="module">
+import { World } from '/src/gfx/world.ts'; import { newState } from '/src/core/sim.ts'; import { sampleTank } from '/src/core/sample.ts';
+const q=new URLSearchParams(location.search); const now=new Date(2026,5,1,+(q.get('h')??13)).getTime(); const w=new World(document.getElementById('view'), newState(9,4.6,4.2,now)); window.w=w;
+const s=sampleTank(w,now,q.get('k')??'torii'); if(q.get('light')) s.light.id=q.get('light'); if(q.get('bg')) s.backdrop=q.get('bg'); w.rebuild(s); w.watch=q.has('watch'); if(q.get('q')) w.setQuality(q.get('q'));
+let t=performance.now(); window.N=0; const f=()=>{const n=performance.now(); w.frame((n-t)/1000, now); t=n; window.N++; requestAnimationFrame(f)}; f();
+</script>

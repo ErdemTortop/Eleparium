@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Eleparium",
+  "version": "1.0.0",
+  "identifier": "io.github.erdemtortop.eleparium",
+  "build": { "beforeDevCommand": "npm run dev", "devUrl": "http://localhost:5188", "beforeBuildCommand": "npm run build", "frontendDist": "../dist" },
+  "app": {
+    "windows": [{ "title": "Eleparium", "width": 1440, "height": 900, "minWidth": 420, "minHeight": 260, "center": true, "backgroundColor": "#060509", "additionalBrowserArgs": "--force_high_performance_gpu --disable-features=msWebOOUI,msPdfOOUI" }],
+    "security": { "csp": null }
+  },
+  "bundle": { "active": true, "targets": ["nsis"], "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.ico"], "license": "MIT", "category": "Game", "shortDescription": "A living aquarium for your desktop" }
+}
